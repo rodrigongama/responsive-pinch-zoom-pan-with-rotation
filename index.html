@@ -15,11 +15,15 @@
       }
       #stage {
         will-change: transform;
+        position: relative;
       }
       #stage img {
         pointer-events: none;
         user-select: none;
         -webkit-user-drag: none;
+      }
+      #magnifier {
+        pointer-events: none;
       }
     </style>
   </head>
@@ -29,6 +33,11 @@
       class="fixed inset-0 flex items-center justify-center overflow-hidden bg-gradient-to-b from-slate-900 to-slate-950"
     >
       <div id="stage" class="cursor-grab active:cursor-grabbing">
+        <div
+          id="transform-origin-marker"
+          class="pointer-events-none absolute left-1/2 top-1/2 h-0 w-0 -translate-x-1/2 -translate-y-1/2"
+          aria-hidden="true"
+        ></div>
         <img
           id="photo"
           src="./fixed.jpeg"
@@ -41,17 +50,41 @@
     </div>
 
     <div
+      id="magnifier"
+      class="fixed z-20 hidden rounded-full border-2 border-white/40 bg-slate-900/90 shadow-2xl shadow-black/60 ring-2 ring-black/30"
+      style="width: 160px; height: 160px"
+      aria-hidden="true"
+    >
+      <canvas
+        id="magnifier-canvas"
+        class="block h-full w-full rounded-full"
+        width="160"
+        height="160"
+      ></canvas>
+    </div>
+
+    <div
       class="pointer-events-none fixed bottom-0 left-0 right-0 z-10 flex flex-col items-center gap-2 p-4 pb-[max(1rem,env(safe-area-inset-bottom))]"
     >
       <p
         class="pointer-events-none max-w-md text-center text-xs text-slate-500"
       >
         Touch: drag to pan · two fingers to pinch-zoom and rotate · mouse: drag
-        to pan · wheel to zoom · buttons for zoom / rotate / reset.
+        to pan · wheel to zoom · magnifier follows pointer over the image ·
+        buttons for zoom / rotate / reset.
       </p>
       <div
         class="pointer-events-auto flex flex-wrap items-center justify-center gap-2"
       >
+        <button
+          type="button"
+          id="btn-magnifier"
+          class="rounded-lg bg-slate-800 px-3 py-2 text-sm font-medium text-slate-100 ring-1 ring-white/10 transition hover:bg-slate-700 active:scale-[0.98]"
+          aria-pressed="false"
+          aria-label="Toggle magnifying glass"
+        >
+          Magnifier
+        </button>
         <button
           type="button"
           id="btn-zoom-out"
@@ -96,11 +129,18 @@
       (function () {
         const viewport = document.getElementById("viewport");
         const stage = document.getElementById("stage");
+        const photo = document.getElementById("photo");
+        const originMarker = document.getElementById("transform-origin-marker");
+        const magnifierEl = document.getElementById("magnifier");
+        const magnifierCanvas = document.getElementById("magnifier-canvas");
+        const magnifierCtx = magnifierCanvas.getContext("2d");
 
         const MIN_SCALE = 0.35;
         const MAX_SCALE = 6;
         const WHEEL_ZOOM_SENSITIVITY = 0.0015;
         const BUTTON_ZOOM_STEP = 1.15;
+        const LENS_CSS_PX = 400;
+        const MAGNIFIER_ZOOM = 2;
 
         let tx = 0;
         let ty = 0;
@@ -115,6 +155,9 @@
 
         /** @type {{ distance: number, scale: number, angle: number, rotationDeg: number } | null} */
         let pinch = null;
+
+        let magnifierActive = false;
+        let magnifierVisible = false;
 
         function clampScale(s) {
           return Math.min(MAX_SCALE, Math.max(MIN_SCALE, s));
@@ -131,6 +174,153 @@
             "deg) scale(" +
             scale +
             ")";
+          if (magnifierActive && magnifierVisible) {
+            scheduleMagnifierRedraw();
+          }
+        }
+
+        function resizeMagnifierCanvas() {
+          const dpr = window.devicePixelRatio || 1;
+          magnifierCanvas.width = Math.round(LENS_CSS_PX * dpr);
+          magnifierCanvas.height = Math.round(LENS_CSS_PX * dpr);
+          magnifierCanvas.style.width = LENS_CSS_PX + "px";
+          magnifierCanvas.style.height = LENS_CSS_PX + "px";
+          magnifierCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        }
+
+        /** Map pointer (client coords) to photo pixel in natural space, or null if off image. */
+        function pointerToNaturalImage(clientX, clientY) {
+          const om = originMarker.getBoundingClientRect();
+          const ox = om.left + om.width / 2;
+          const oy = om.top + om.height / 2;
+          const dxc = clientX - ox;
+          const dyc = clientY - oy;
+
+          const invS = 1 / scale;
+          const rad = (-rotationDeg * Math.PI) / 180;
+          const c = Math.cos(rad);
+          const sn = Math.sin(rad);
+          const lx = invS * (c * dxc - sn * dyc);
+          const ly = invS * (sn * dxc + c * dyc);
+
+          const cLocalX = stage.clientWidth / 2;
+          const cLocalY = stage.clientHeight / 2;
+          const localX = cLocalX + lx;
+          const localY = cLocalY + ly;
+
+          const u = localX - photo.offsetLeft;
+          const v = localY - photo.offsetTop;
+          if (
+            u < 0 ||
+            v < 0 ||
+            u > photo.offsetWidth ||
+            v > photo.offsetHeight
+          ) {
+            return null;
+          }
+
+          const nw = photo.naturalWidth;
+          const nh = photo.naturalHeight;
+          if (nw === 0 || nh === 0) return null;
+
+          const natX = (u / photo.offsetWidth) * nw;
+          const natY = (v / photo.offsetHeight) * nh;
+          return { natX: natX, natY: natY, nw: nw, nh: nh };
+        }
+
+        let magnifierRaf = 0;
+        let lastMagnifierClientX = 0;
+        let lastMagnifierClientY = 0;
+
+        function scheduleMagnifierRedraw() {
+          if (!magnifierActive || !magnifierVisible) return;
+          if (magnifierRaf) return;
+          magnifierRaf = requestAnimationFrame(function () {
+            magnifierRaf = 0;
+            drawMagnifier(lastMagnifierClientX, lastMagnifierClientY);
+          });
+        }
+
+        function drawMagnifier(clientX, clientY) {
+          if (!magnifierActive || !magnifierVisible) return;
+
+          const pt = pointerToNaturalImage(clientX, clientY);
+          const ctx = magnifierCtx;
+          const W = LENS_CSS_PX;
+
+          ctx.save();
+          ctx.clearRect(0, 0, W, W);
+          ctx.beginPath();
+          ctx.arc(W / 2, W / 2, W / 2 - 1, 0, Math.PI * 2);
+          ctx.clip();
+
+          if (pt) {
+            const dispW = photo.offsetWidth;
+            const dispH = photo.offsetHeight;
+            const srcW = (W / MAGNIFIER_ZOOM) * (pt.nw / dispW);
+            const srcH = (W / MAGNIFIER_ZOOM) * (pt.nh / dispH);
+            let sx = pt.natX - srcW / 2;
+            let sy = pt.natY - srcH / 2;
+            sx = Math.max(0, Math.min(pt.nw - srcW, sx));
+            sy = Math.max(0, Math.min(pt.nh - srcH, sy));
+            ctx.drawImage(photo, sx, sy, srcW, srcH, 0, 0, W, W);
+          }
+
+          ctx.restore();
+          ctx.strokeStyle = "rgba(255,255,255,0.35)";
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(W / 2, W / 2, W / 2 - 1, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+
+        function positionMagnifier(clientX, clientY) {
+          const half = LENS_CSS_PX / 2;
+          let left = clientX - half;
+          let top = clientY - half;
+          const pad = 8;
+          const vw = window.innerWidth;
+          const vh = window.innerHeight;
+          left = Math.max(pad, Math.min(vw - LENS_CSS_PX - pad, left));
+          top = Math.max(pad, Math.min(vh - LENS_CSS_PX - pad, top));
+          magnifierEl.style.left = left + "px";
+          magnifierEl.style.top = top + "px";
+        }
+
+        function updateMagnifierFromEvent(clientX, clientY) {
+          lastMagnifierClientX = clientX;
+          lastMagnifierClientY = clientY;
+          const pt = pointerToNaturalImage(clientX, clientY);
+          if (!pt) {
+            magnifierVisible = false;
+            magnifierEl.classList.add("hidden");
+            return;
+          }
+          magnifierVisible = true;
+          magnifierEl.classList.remove("hidden");
+          positionMagnifier(clientX, clientY);
+          drawMagnifier(clientX, clientY);
+        }
+
+        function setMagnifierActive(on) {
+          magnifierActive = on;
+          const btn = document.getElementById("btn-magnifier");
+          btn.setAttribute("aria-pressed", on ? "true" : "false");
+          if (on) {
+            btn.classList.remove("bg-slate-800");
+            btn.classList.add("bg-amber-700", "ring-amber-500/40");
+            stage.classList.remove("cursor-grab", "active:cursor-grabbing");
+            viewport.style.cursor = "crosshair";
+            dragging = false;
+            resizeMagnifierCanvas();
+          } else {
+            btn.classList.add("bg-slate-800");
+            btn.classList.remove("bg-amber-700", "ring-amber-500/40");
+            stage.classList.add("cursor-grab", "active:cursor-grabbing");
+            viewport.style.cursor = "";
+            magnifierVisible = false;
+            magnifierEl.classList.add("hidden");
+          }
         }
 
         function reset() {
@@ -191,12 +381,14 @@
             };
           } else if (e.touches.length === 1) {
             pinch = null;
-            dragging = true;
-            const t = e.touches[0];
-            dragStartX = t.clientX;
-            dragStartY = t.clientY;
-            startTx = tx;
-            startTy = ty;
+            if (!magnifierActive) {
+              dragging = true;
+              const t = e.touches[0];
+              dragStartX = t.clientX;
+              dragStartY = t.clientY;
+              startTx = tx;
+              startTy = ty;
+            }
           }
         }
 
@@ -213,6 +405,10 @@
             rotationDeg =
               pinch.rotationDeg + ((a - pinch.angle) * 180) / Math.PI;
             applyTransform();
+          } else if (e.touches.length === 1 && magnifierActive) {
+            e.preventDefault();
+            const t = e.touches[0];
+            updateMagnifierFromEvent(t.clientX, t.clientY);
           } else if (e.touches.length === 1 && dragging && !pinch) {
             e.preventDefault();
             const t = e.touches[0];
@@ -228,17 +424,20 @@
             pinch = null;
           } else if (e.touches.length === 1) {
             pinch = null;
-            dragging = true;
-            const t = e.touches[0];
-            dragStartX = t.clientX;
-            dragStartY = t.clientY;
-            startTx = tx;
-            startTy = ty;
+            if (!magnifierActive) {
+              dragging = true;
+              const t = e.touches[0];
+              dragStartX = t.clientX;
+              dragStartY = t.clientY;
+              startTx = tx;
+              startTy = ty;
+            }
           }
         }
 
         function onMouseDown(e) {
           if (e.button !== 0) return;
+          if (magnifierActive) return;
           dragging = true;
           dragStartX = e.clientX;
           dragStartY = e.clientY;
@@ -247,6 +446,10 @@
         }
 
         function onMouseMove(e) {
+          if (magnifierActive) {
+            updateMagnifierFromEvent(e.clientX, e.clientY);
+            return;
+          }
           if (!dragging) return;
           tx = startTx + (e.clientX - dragStartX);
           ty = startTy + (e.clientY - dragStartY);
@@ -275,6 +478,32 @@
         window.addEventListener("mouseup", onMouseUp);
         viewport.addEventListener("wheel", onWheel, { passive: false });
 
+        function hideMagnifierLens() {
+          if (!magnifierActive) return;
+          magnifierVisible = false;
+          magnifierEl.classList.add("hidden");
+        }
+        document.documentElement.addEventListener(
+          "mouseleave",
+          hideMagnifierLens,
+        );
+        window.addEventListener("blur", hideMagnifierLens);
+
+        window.addEventListener("resize", function () {
+          if (magnifierActive) resizeMagnifierCanvas();
+        });
+
+        photo.addEventListener("load", function () {
+          if (magnifierActive && magnifierVisible) {
+            drawMagnifier(lastMagnifierClientX, lastMagnifierClientY);
+          }
+        });
+
+        document
+          .getElementById("btn-magnifier")
+          .addEventListener("click", function () {
+            setMagnifierActive(!magnifierActive);
+          });
         document
           .getElementById("btn-zoom-out")
           .addEventListener("click", function () {
