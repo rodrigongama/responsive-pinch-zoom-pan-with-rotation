@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"
+    />
+    <title>Pinch · Zoom · Pan · Rotate (vanilla)</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+      /* Prevent browser handling so our gestures own pinch/pan */
+      #viewport {
+        touch-action: none;
+      }
+      #stage {
+        will-change: transform;
+      }
+      #stage img {
+        pointer-events: none;
+        user-select: none;
+        -webkit-user-drag: none;
+      }
+    </style>
+  </head>
+  <body class="min-h-screen bg-slate-950 text-slate-200 antialiased">
+    <div
+      id="viewport"
+      class="fixed inset-0 flex items-center justify-center overflow-hidden bg-gradient-to-b from-slate-900 to-slate-950"
+    >
+      <div id="stage" class="cursor-grab active:cursor-grabbing">
+        <img
+          id="photo"
+          src="./fixed.jpeg"
+          alt="Sample photo for pinch-zoom demo"
+          width="1200"
+          height="900"
+          class="max-h-[min(85vh,900px)] w-auto max-w-[min(92vw,1200px)] rounded-lg shadow-2xl shadow-black/50 ring-1 ring-white/10"
+        />
+      </div>
+    </div>
+
+    <div
+      class="pointer-events-none fixed bottom-0 left-0 right-0 z-10 flex flex-col items-center gap-2 p-4 pb-[max(1rem,env(safe-area-inset-bottom))]"
+    >
+      <p
+        class="pointer-events-none max-w-md text-center text-xs text-slate-500"
+      >
+        Touch: drag to pan · two fingers to pinch-zoom and rotate · mouse: drag
+        to pan · wheel to zoom · buttons for zoom / rotate / reset.
+      </p>
+      <div
+        class="pointer-events-auto flex flex-wrap items-center justify-center gap-2"
+      >
+        <button
+          type="button"
+          id="btn-zoom-out"
+          class="rounded-lg bg-slate-800 px-3 py-2 text-sm font-medium text-slate-100 ring-1 ring-white/10 transition hover:bg-slate-700 active:scale-[0.98]"
+          aria-label="Zoom out"
+        >
+          Zoom −
+        </button>
+        <button
+          type="button"
+          id="btn-zoom-in"
+          class="rounded-lg bg-slate-800 px-3 py-2 text-sm font-medium text-slate-100 ring-1 ring-white/10 transition hover:bg-slate-700 active:scale-[0.98]"
+          aria-label="Zoom in"
+        >
+          Zoom +
+        </button>
+        <button
+          type="button"
+          id="btn-rotate-ccw"
+          class="rounded-lg bg-slate-800 px-3 py-2 text-sm font-medium text-slate-100 ring-1 ring-white/10 transition hover:bg-slate-700 active:scale-[0.98]"
+        >
+          Rotate −15°
+        </button>
+        <button
+          type="button"
+          id="btn-rotate-cw"
+          class="rounded-lg bg-slate-800 px-3 py-2 text-sm font-medium text-slate-100 ring-1 ring-white/10 transition hover:bg-slate-700 active:scale-[0.98]"
+        >
+          Rotate +15°
+        </button>
+        <button
+          type="button"
+          id="btn-reset"
+          class="rounded-lg bg-indigo-600 px-3 py-2 text-sm font-medium text-white shadow-lg shadow-indigo-900/40 ring-1 ring-white/10 transition hover:bg-indigo-500 active:scale-[0.98]"
+        >
+          Reset
+        </button>
+      </div>
+    </div>
+
+    <script>
+      (function () {
+        const viewport = document.getElementById("viewport");
+        const stage = document.getElementById("stage");
+
+        const MIN_SCALE = 0.35;
+        const MAX_SCALE = 6;
+        const WHEEL_ZOOM_SENSITIVITY = 0.0015;
+        const BUTTON_ZOOM_STEP = 1.15;
+
+        let tx = 0;
+        let ty = 0;
+        let scale = 1;
+        let rotationDeg = 0;
+
+        let dragging = false;
+        let dragStartX = 0;
+        let dragStartY = 0;
+        let startTx = 0;
+        let startTy = 0;
+
+        /** @type {{ distance: number, scale: number, angle: number, rotationDeg: number } | null} */
+        let pinch = null;
+
+        function clampScale(s) {
+          return Math.min(MAX_SCALE, Math.max(MIN_SCALE, s));
+        }
+
+        function applyTransform() {
+          stage.style.transform =
+            "translate(" +
+            tx +
+            "px," +
+            ty +
+            "px) rotate(" +
+            rotationDeg +
+            "deg) scale(" +
+            scale +
+            ")";
+        }
+
+        function reset() {
+          tx = 0;
+          ty = 0;
+          scale = 1;
+          rotationDeg = 0;
+          applyTransform();
+        }
+
+        /** Zoom toward a screen point (e.g. cursor or viewport center). */
+        function zoomAtScreenPoint(clientX, clientY, nextScale) {
+          const next = clampScale(nextScale);
+          if (next === scale) return;
+
+          const rect = stage.getBoundingClientRect();
+          const cx = rect.left + rect.width / 2;
+          const cy = rect.top + rect.height / 2;
+          const px = clientX - cx;
+          const py = clientY - cy;
+          const factor = next / scale;
+
+          tx = px + (tx - px) * factor;
+          ty = py + (ty - py) * factor;
+          scale = next;
+          applyTransform();
+        }
+
+        function zoomFromButton(direction) {
+          const v = viewport.getBoundingClientRect();
+          const factor =
+            direction > 0 ? BUTTON_ZOOM_STEP : 1 / BUTTON_ZOOM_STEP;
+          zoomAtScreenPoint(
+            v.left + v.width / 2,
+            v.top + v.height / 2,
+            scale * factor,
+          );
+        }
+
+        function distance(a, b) {
+          return Math.hypot(b.clientX - a.clientX, b.clientY - a.clientY);
+        }
+
+        function angle(a, b) {
+          return Math.atan2(b.clientY - a.clientY, b.clientX - a.clientX);
+        }
+
+        function onTouchStart(e) {
+          if (e.touches.length === 2) {
+            dragging = false;
+            const t0 = e.touches[0];
+            const t1 = e.touches[1];
+            pinch = {
+              distance: distance(t0, t1),
+              scale: scale,
+              angle: angle(t0, t1),
+              rotationDeg: rotationDeg,
+            };
+          } else if (e.touches.length === 1) {
+            pinch = null;
+            dragging = true;
+            const t = e.touches[0];
+            dragStartX = t.clientX;
+            dragStartY = t.clientY;
+            startTx = tx;
+            startTy = ty;
+          }
+        }
+
+        function onTouchMove(e) {
+          if (e.touches.length === 2 && pinch) {
+            e.preventDefault();
+            const t0 = e.touches[0];
+            const t1 = e.touches[1];
+            const d = distance(t0, t1);
+            if (pinch.distance > 0) {
+              scale = clampScale(pinch.scale * (d / pinch.distance));
+            }
+            const a = angle(t0, t1);
+            rotationDeg =
+              pinch.rotationDeg + ((a - pinch.angle) * 180) / Math.PI;
+            applyTransform();
+          } else if (e.touches.length === 1 && dragging && !pinch) {
+            e.preventDefault();
+            const t = e.touches[0];
+            tx = startTx + (t.clientX - dragStartX);
+            ty = startTy + (t.clientY - dragStartY);
+            applyTransform();
+          }
+        }
+
+        function onTouchEnd(e) {
+          if (e.touches.length === 0) {
+            dragging = false;
+            pinch = null;
+          } else if (e.touches.length === 1) {
+            pinch = null;
+            dragging = true;
+            const t = e.touches[0];
+            dragStartX = t.clientX;
+            dragStartY = t.clientY;
+            startTx = tx;
+            startTy = ty;
+          }
+        }
+
+        function onMouseDown(e) {
+          if (e.button !== 0) return;
+          dragging = true;
+          dragStartX = e.clientX;
+          dragStartY = e.clientY;
+          startTx = tx;
+          startTy = ty;
+        }
+
+        function onMouseMove(e) {
+          if (!dragging) return;
+          tx = startTx + (e.clientX - dragStartX);
+          ty = startTy + (e.clientY - dragStartY);
+          applyTransform();
+        }
+
+        function onMouseUp() {
+          dragging = false;
+        }
+
+        function onWheel(e) {
+          e.preventDefault();
+          const delta = -e.deltaY * WHEEL_ZOOM_SENSITIVITY;
+          zoomAtScreenPoint(e.clientX, e.clientY, scale * (1 + delta));
+        }
+
+        viewport.addEventListener("touchstart", onTouchStart, {
+          passive: true,
+        });
+        viewport.addEventListener("touchmove", onTouchMove, { passive: false });
+        viewport.addEventListener("touchend", onTouchEnd, { passive: true });
+        viewport.addEventListener("touchcancel", onTouchEnd, { passive: true });
+
+        viewport.addEventListener("mousedown", onMouseDown);
+        window.addEventListener("mousemove", onMouseMove);
+        window.addEventListener("mouseup", onMouseUp);
+        viewport.addEventListener("wheel", onWheel, { passive: false });
+
+        document
+          .getElementById("btn-zoom-out")
+          .addEventListener("click", function () {
+            zoomFromButton(-1);
+          });
+        document
+          .getElementById("btn-zoom-in")
+          .addEventListener("click", function () {
+            zoomFromButton(1);
+          });
+        document
+          .getElementById("btn-rotate-ccw")
+          .addEventListener("click", function () {
+            rotationDeg -= 15;
+            applyTransform();
+          });
+        document
+          .getElementById("btn-rotate-cw")
+          .addEventListener("click", function () {
+            rotationDeg += 15;
+            applyTransform();
+          });
+        document.getElementById("btn-reset").addEventListener("click", reset);
+
+        applyTransform();
+      })();
+    </script>
+  </body>
+</html>
